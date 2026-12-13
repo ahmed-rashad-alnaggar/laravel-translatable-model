@@ -20,7 +20,7 @@ return [
     |
     | Controls how the system behaves when a translatable attribute's
     | translation for the requested locale is missing.
-    | Only applies to models that don't declare their own $defaultTranslationsFallbackStrategy property.
+    | Only applies to models that use the default getDefaultTranslationsFallbackStrategy() method.
     |
     | Supported values:
     |

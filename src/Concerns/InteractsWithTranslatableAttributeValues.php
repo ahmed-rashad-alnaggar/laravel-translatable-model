@@ -40,12 +40,11 @@ trait InteractsWithTranslatableAttributeValues
 
         $attribute = $this->getArrayAttributeByKey($key);
 
-        foreach ($this->resolveNestedConcreteTranslatableAttributes($key) as $nestedConcreteTranslatableAttribute) {
-            $translationKey = $this->resolveTranslationKey("{$key}.{$nestedConcreteTranslatableAttribute}", keyVerifiedExistenceAgainstModelData: true);
+        foreach ($this->nestedTranslationPaths($key, $attribute) as $translationKey => $path) {
             $translation = $this->getTranslationWithResolvedKey($translationKey, $locale, $fallbackStrategy);
 
             if (! is_null($translation)) {
-                Arr::set($attribute, $nestedConcreteTranslatableAttribute, $this->decodeNestedTranslation($translation));
+                Arr::set($attribute, $path, $this->decodeNestedTranslation($translation));
             }
         }
 
@@ -72,6 +71,7 @@ trait InteractsWithTranslatableAttributeValues
         // to its previous placeholder.
         $returnValue = parent::setAttribute($key, $value);
 
+        unset($this->classCastCache[$key], $this->attributeCastCache[$key]);
         $this->setTranslationWithResolvedKey($key, $this->getAttributeFromArray($key), $locale);
 
         $this->attributes[$key] = $placeholder;
@@ -90,51 +90,9 @@ trait InteractsWithTranslatableAttributeValues
      */
     protected function setColumnNestingTranslatables(string $key, mixed $value, string $locale): mixed
     {
-        $oldAttribute = $this->getArrayAttributeByKey($key);
-        $oldResolvedTranslationKeys = [];
-
-        foreach ($this->resolveNestedConcreteTranslatableAttributes($key) as $nestedConcreteTranslatableAttribute) {
-            $oldResolvedTranslationKeys[$this->resolveTranslationKey("{$key}.{$nestedConcreteTranslatableAttribute}", keyVerifiedExistenceAgainstModelData: true)] = $nestedConcreteTranslatableAttribute;
-        }
-
-        // Run the whole payload through the real cast pipeline first (e.g. array
-        // cast, encryption), so each tracked leaf's translation is extracted in
-        // its normalized, storable form rather than the raw pre-cast input.
-        $returnValue = parent::setAttribute($key, $value);
-
-        $newAttribute = $this->getArrayAttributeByKey($key);
-        $newResolvedTranslationKeys = [];
-
-        foreach ($this->resolveNestedConcreteTranslatableAttributes($key) as $nestedConcreteTranslatableAttribute) {
-            $newResolvedTranslationKey = $this->resolveTranslationKey("{$key}.{$nestedConcreteTranslatableAttribute}", keyVerifiedExistenceAgainstModelData: true);
-            $translation = $this->encodeNestedTranslation(Arr::get($newAttribute, $nestedConcreteTranslatableAttribute));
-
-            // Restore the placeholder by resolved key, not position - the item may
-            // have moved, but its previous value still needs to be looked up from
-            // where it used to sit in $oldAttribute.
-            //
-            // A resolved key with no entry in $oldResolvedTranslationKeys is a
-            // genuinely new leaf - there is no prior placeholder to preserve,
-            // so the placeholder is `null`, not whatever happens to sit at the
-            // new position in $newAttribute.
-            $placeholder = array_key_exists($newResolvedTranslationKey, $oldResolvedTranslationKeys)
-                ? Arr::get($oldAttribute, $oldResolvedTranslationKeys[$newResolvedTranslationKey])
-                : null;
-
-            $this->setTranslationWithResolvedKey($newResolvedTranslationKey, $translation, $locale);
-
-            Arr::set($newAttribute, $nestedConcreteTranslatableAttribute, $placeholder);
-
-            $newResolvedTranslationKeys[$newResolvedTranslationKey] = $nestedConcreteTranslatableAttribute;
-        }
-
-        $this->removeTranslationsWithResolvedKeys(array_keys(array_diff_key($oldResolvedTranslationKeys, $newResolvedTranslationKeys)));
-
-        $this->attributes[$key] = ! is_null($this->getAttributeFromArray($key))
-            ? $this->castColumnNestingTranslatablesArrayValue($key, $newAttribute)
-            : null;
-
-        return $returnValue;
+        return $this->updateNestedTranslations($key, $locale, function () use ($key, $value): mixed {
+            return parent::setAttribute($key, $value);
+        });
     }
 
     /**
@@ -173,25 +131,23 @@ trait InteractsWithTranslatableAttributeValues
             throw new \LogicException("Unable to set the json attribute [{$key}]: its enclosing translatable attribute [{$concreteTranslatable}] has no translation for the locale [{$locale}].");
         }
 
-        if (! str_contains($concreteTranslatable, '.')) {
-            // Swap the translation in as the live attribute value, so
-            // parent::fillJsonAttribute() applies the incoming value on top of the
-            // translation's own structure - through the column's real cast pipeline -
-            // rather than on top of the raw placeholder; then extract the merged
-            // result and restore the placeholder.
+        $path = implode('.', array_slice($keySegments, $translatableSegmentsCount));
 
+        if (! str_contains($concreteTranslatable, '.')) {
+            // Apply the edit to the translated structure instead of the placeholder.
             $placeholder = $this->getAttributeFromArray($concreteTranslatable);
 
             $this->attributes[$concreteTranslatable] = $translation;
 
-            parent::fillJsonAttribute(str_replace('.', '->', $key), $value);
-
-            $translation = $this->getAttributeFromArray($concreteTranslatable);
-
-            $this->attributes[$concreteTranslatable] = $placeholder;
+            try {
+                $translation = $this->castColumnNestingTranslatablesArrayValue(
+                    $concreteTranslatable,
+                    $this->getArrayAttributeWithValue($path, $concreteTranslatable, $value)
+                );
+            } finally {
+                $this->attributes[$concreteTranslatable] = $placeholder;
+            }
         } else {
-            $path = implode('.', array_slice($keySegments, $translatableSegmentsCount));
-
             $translation = $this->decodeNestedTranslation($translation);
 
             Arr::set($translation, $path, $value);
@@ -215,7 +171,18 @@ trait InteractsWithTranslatableAttributeValues
      */
     protected function fillTranslatableJsonAttribute(string $key, mixed $value, string $locale): static
     {
-        $this->setTranslationWithResolvedKey($this->resolveTranslationKey($key), $this->encodeNestedTranslation($value), $locale);
+        $translation = $this->encodeNestedTranslation($value);
+        [$column, $path] = explode('.', $key, 2);
+
+        if (
+            isset($this->getCachedTranslatablesMap()['literals'][$key])
+            && array_key_exists($column, $this->attributes)
+            && ! Arr::has($this->getArrayAttributeByKey($column), $path)
+        ) {
+            parent::fillJsonAttribute(str_replace('.', '->', $key), null);
+        }
+
+        $this->setTranslationWithResolvedKey($this->resolveTranslationKey($key), $translation, $locale);
 
         return $this;
     }
@@ -231,53 +198,97 @@ trait InteractsWithTranslatableAttributeValues
      */
     protected function fillJsonAttributeNestingTranslatables(string $key, mixed $value, string $locale): static
     {
-        $jsonAttributeKey = str_replace('.', '->', $key);
-        [$column, $path] = explode('.', $key, 2);
+        return $this->updateNestedTranslations($key, $locale, function () use ($key, $value): static {
+            [$column, $path] = explode('.', $key, 2);
+            $this->attributes[$column] = $this->castColumnNestingTranslatablesArrayValue(
+                $column,
+                $this->getArrayAttributeWithValue($path, $column, $value)
+            );
 
-        $oldAttribute = Arr::get($this->getArrayAttributeByKey($column), $path);
-        $oldResolvedTranslationKeys = [];
+            return $this;
+        });
+    }
 
-        foreach ($this->resolveNestedConcreteTranslatableAttributes($key) as $nestedConcreteTranslatableAttribute) {
-            $oldResolvedTranslationKeys[$this->resolveTranslationKey("{$key}.{$nestedConcreteTranslatableAttribute}", keyVerifiedExistenceAgainstModelData: true)] = $nestedConcreteTranslatableAttribute;
+    /**
+     * Extract translations after casting the new payload. Resolve every identity
+     * before changing the queue so a malformed item cannot leave a partial write.
+     */
+    protected function updateNestedTranslations(string $key, string $locale, callable $write): mixed
+    {
+        $column = explode('.', $key, 2)[0];
+        $originalAttributes = $this->attributes;
+        $original = $this->getArrayAttributeByKey($column);
+        $oldPaths = $this->nestedTranslationPaths($key, $original);
+        $translations = [];
+
+        try {
+            $result = $write();
+            unset($this->classCastCache[$column], $this->attributeCastCache[$column]);
+
+            $updated = $this->getArrayAttributeByKey($column);
+            $newPaths = $this->nestedTranslationPaths($key, $updated);
+
+            foreach ($newPaths as $translationKey => $path) {
+                $translations[$translationKey] = $this->encodeNestedTranslation(Arr::get($updated, $path));
+
+                // Carry placeholders with their identities when items move.
+                $placeholder = isset($oldPaths[$translationKey])
+                    ? Arr::get($original, $oldPaths[$translationKey])
+                    : null;
+
+                Arr::set($updated, $path, $placeholder);
+            }
+
+            if (isset($this->attributes[$column])) {
+                $this->attributes[$column] = $this->castColumnNestingTranslatablesArrayValue($column, $updated);
+            }
+        } catch (\Throwable $exception) {
+            $this->attributes = $originalAttributes;
+
+            throw $exception;
         }
 
-        // Write the incoming value first, so live attribute data reflects the new
-        // structure and the second `resolveNestedConcreteTranslatableAttributes()`
-        // call below enumerates leaves (and any wildcard positions) against
-        // the actual post-update state, the same way `setColumnNestingTranslatables()`
-        // resolves against post-cast data.
-        parent::fillJsonAttribute($jsonAttributeKey, $value);
-
-        $newResolvedTranslationKeys = [];
-
-        foreach ($this->resolveNestedConcreteTranslatableAttributes($key) as $nestedConcreteTranslatableAttribute) {
-            $newResolvedTranslationKey = $this->resolveTranslationKey("{$key}.{$nestedConcreteTranslatableAttribute}", keyVerifiedExistenceAgainstModelData: true);
-            $translation = $this->encodeNestedTranslation(Arr::get($value, $nestedConcreteTranslatableAttribute));
-
-            // Restore the placeholder by resolved key, not position - the item
-            // may have moved, but its previous value still needs to be looked
-            // up from where it used to sit under $oldAttribute.
-            //
-            // A resolved key with no entry in $oldResolvedTranslationKeys is a
-            // genuinely new leaf - there is no prior placeholder to preserve,
-            // so the placeholder is `null`, not whatever happens to sit at the
-            // new position in $value.
-            $placeholder = array_key_exists($newResolvedTranslationKey, $oldResolvedTranslationKeys)
-                ? Arr::get($oldAttribute, $oldResolvedTranslationKeys[$newResolvedTranslationKey])
-                : null;
-
-            $this->setTranslationWithResolvedKey($newResolvedTranslationKey, $translation, $locale);
-
-            Arr::set($value, $nestedConcreteTranslatableAttribute, $placeholder);
-
-            $newResolvedTranslationKeys[$newResolvedTranslationKey] = $nestedConcreteTranslatableAttribute;
+        foreach ($translations as $translationKey => $translation) {
+            $this->setTranslationWithResolvedKey($translationKey, $translation, $locale);
         }
 
-        $this->removeTranslationsWithResolvedKeys(array_keys(array_diff_key($oldResolvedTranslationKeys, $newResolvedTranslationKeys)));
+        $this->removeTranslationsWithResolvedKeys(array_keys(array_diff_key($oldPaths, $newPaths)));
 
-        // Overwrite the just-written real values with placeholders, so the JSON
-        // column ends up holding placeholder data rather than translations.
-        return parent::fillJsonAttribute($jsonAttributeKey, $value);
+        return $result;
+    }
+
+    /**
+     * @return array<string, string> Paths within the column indexed by storage key.
+     */
+    protected function nestedTranslationPaths(string $key, array $attribute): array
+    {
+        $paths = [];
+        $literals = $this->getCachedTranslatablesMap()['literals'];
+
+        foreach ($this->resolveNestedConcreteTranslatableAttributes($key) as $relativePath) {
+            $path = "{$key}.{$relativePath}";
+            $columnPath = explode('.', $path, 2)[1];
+
+            if (! Arr::has($attribute, $columnPath)) {
+                continue;
+            }
+
+            if (isset($literals[$path])) {
+                $paths[$path] = $columnPath;
+
+                continue;
+            }
+
+            $translationKey = $this->resolveTranslationKey($path, keyVerifiedExistenceAgainstModelData: true, attribute: $attribute);
+
+            if (isset($paths[$translationKey])) {
+                throw new \LogicException("Duplicate wildcard identity for translatable attribute [{$path}].");
+            }
+
+            $paths[$translationKey] = $columnPath;
+        }
+
+        return $paths;
     }
 
     /**
@@ -290,7 +301,7 @@ trait InteractsWithTranslatableAttributeValues
      */
     protected function castColumnNestingTranslatablesArrayValue(string $key, array $value): string
     {
-        $value = $this->asJson($value, $this->getJsonCastFlags($key));
+        $value = $this->castAttributeAsJson($key, $value);
 
         $value = $this->isEncryptedCastable($key)
             ? $this->castAttributeAsEncryptedString($key, $value)
@@ -313,7 +324,7 @@ trait InteractsWithTranslatableAttributeValues
      */
     protected function encodeNestedTranslation(mixed $value): ?string
     {
-        return is_null($value) ? null : json_encode($value);
+        return is_null($value) ? null : json_encode($value, JSON_THROW_ON_ERROR);
     }
 
     /**

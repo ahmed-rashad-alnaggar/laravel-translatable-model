@@ -4,6 +4,8 @@ namespace Alnaggar\Laravel\TranslatableModel;
 
 use Alnaggar\Laravel\TranslatableModel\Concerns;
 use Illuminate\Contracts\Database\Eloquent\CastsInboundAttributes;
+use Illuminate\Database\Eloquent\Builder;
+use Override;
 
 trait HasTranslations
 {
@@ -18,6 +20,7 @@ trait HasTranslations
     /**
      * {@inheritDoc}
      */
+    #[Override]
     protected function newBaseQueryBuilder()
     {
         if ($this->isTranslationsDisabled()) {
@@ -35,6 +38,7 @@ trait HasTranslations
     /**
      * {@inheritDoc}
      */
+    #[Override]
     public function getAttributeValue($key)
     {
         if (
@@ -63,6 +67,7 @@ trait HasTranslations
     /**
      * {@inheritDoc}
      */
+    #[Override]
     protected function getArrayableAttributes()
     {
         $arrayableAttributes = parent::getArrayableAttributes();
@@ -88,6 +93,30 @@ trait HasTranslations
     /**
      * {@inheritDoc}
      */
+    #[Override]
+    protected function mutateAttributeMarkedAttribute(mixed $key, mixed $value): mixed
+    {
+        if (
+            $this->isTranslationsDisabled()
+            || (! $this->isTranslatableAttribute($key) && ! $this->isNestingTranslatableAttributes($key))
+        ) {
+            return parent::mutateAttributeMarkedAttribute($key, $value);
+        }
+
+        // Laravel keys the accessor cache by attribute alone, across all locales.
+        unset($this->attributeCastCache[$key]);
+
+        try {
+            return parent::mutateAttributeMarkedAttribute($key, $value);
+        } finally {
+            unset($this->attributeCastCache[$key]);
+        }
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    #[Override]
     protected function getClassCastableAttributeValue($key, $value)
     {
         if (
@@ -99,38 +128,23 @@ trait HasTranslations
 
         $caster = $this->resolveCasterClass($key);
 
-        $objectCachingDisabled = $caster->withoutObjectCaching ?? false;
-
-        if (isset($this->classCastCache[$key]) && ! $objectCachingDisabled) {
-            return $this->classCastCache[$key];
-        } else {
-            $value = $caster instanceof CastsInboundAttributes
-                ? $value
-                : $caster->get($this, $key, $value, [
-                    ...$this->attributes,
-                    // $value already reflects the resolved translation or the nested merge.
-                    // Some casts (e.g. AsCollection) ignore it and re-read $attributes[$key]
-                    // directly, so that slot must hold it too, not just the argument.
-                    $key => $value
-                ]);
-
-            if (
-                $caster instanceof CastsInboundAttributes
-                || ! is_object($value)
-                || $objectCachingDisabled
-            ) {
-                unset($this->classCastCache[$key]);
-            } else {
-                $this->classCastCache[$key] = $value;
-            }
-
-            return $value;
-        }
+        // Eloquent merges cached objects back into raw columns on save. A
+        // translated object belongs only to the locale of this read.
+        return $caster instanceof CastsInboundAttributes
+            ? $value
+            : $caster->get($this, $key, $value, [
+                ...$this->attributes,
+                // $value already reflects the resolved translation or the nested merge.
+                // Some casts (e.g. AsCollection) ignore it and re-read $attributes[$key]
+                // directly, so that slot must hold it too, not just the argument.
+                $key => $value
+            ]);
     }
 
     /**
      * {@inheritDoc}
      */
+    #[Override]
     public function setAttribute($key, $value)
     {
         if (
@@ -155,6 +169,7 @@ trait HasTranslations
     /**
      * {@inheritDoc}
      */
+    #[Override]
     public function fillJsonAttribute($key, $value)
     {
         if ($this->isTranslationsDisabled()) {
@@ -181,6 +196,7 @@ trait HasTranslations
     /**
      * {@inheritDoc}
      */
+    #[Override]
     public function discardChanges()
     {
         $this->getTranslationsState()->clear();
@@ -189,14 +205,20 @@ trait HasTranslations
     }
 
     /**
-     * {@inheritDoc}
+     * Reset translations after Eloquent reloads the model via refresh() or refreshForUpdate().
      */
-    public function refresh()
+    #[Override]
+    protected function refreshUsingQuery(Builder $query): static
     {
-        if ($this->exists) {
-            $this->getTranslationsState()->clear();
+        $model = parent::refreshUsingQuery($query);
+
+        $this->getTranslationsState()->reset();
+
+        if ($this->hasDynamicTranslatables()) {
+            $this->cachedTranslatablesMap = ['literals' => [], 'wildcards' => [], 'nested' => []];
+            $this->isCachedTranslatablesMapResolved = false;
         }
 
-        return parent::refresh();
+        return $model;
     }
 }

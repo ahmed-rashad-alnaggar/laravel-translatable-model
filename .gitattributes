@@ -1,0 +1,17 @@
+* text=auto eol=lf
+
+*.php diff=php
+*.md diff=markdown
+
+/.github export-ignore
+/arts export-ignore
+/bootstrap export-ignore
+/storage export-ignore
+/tests export-ignore
+/.env.example export-ignore
+/.gitattributes export-ignore
+/.gitignore export-ignore
+/artisan export-ignore
+/boost.json export-ignore
+/compose.yaml export-ignore
+/phpunit.xml.dist export-ignore

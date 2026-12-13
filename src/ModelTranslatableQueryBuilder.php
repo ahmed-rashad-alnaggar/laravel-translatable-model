@@ -4,19 +4,24 @@ namespace Alnaggar\Laravel\TranslatableModel;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Query\Builder;
-use Illuminate\Database\Query\JoinClause;
-use Illuminate\Support\Traits\Macroable;
+use Illuminate\Database\Query\Expression;
+use Override;
 
 class ModelTranslatableQueryBuilder extends Builder
 {
-    use Macroable;
-
     /**
      * The translatable model being queried.
      *
      * @var \Illuminate\Database\Eloquent\Model&\Alnaggar\Laravel\TranslatableModel\HasTranslations
      */
     protected Model $translatableModel;
+
+    /**
+     * Translation joins required by this query, including nested conditions.
+     *
+     * @var array<string, array{string, string}>
+     */
+    protected array $translationJoins = [];
 
     /**
      * Set the translatable model being queried.
@@ -34,6 +39,7 @@ class ModelTranslatableQueryBuilder extends Builder
     /**
      * {@inheritDoc}
      */
+    #[Override]
     public function where($column, $operator = null, $value = null, $boolean = 'and')
     {
         $column = $this->resolveQueryColumn($column);
@@ -44,6 +50,7 @@ class ModelTranslatableQueryBuilder extends Builder
     /**
      * {@inheritDoc}
      */
+    #[Override]
     public function whereIn($column, $values, $boolean = 'and', $not = false)
     {
         $column = $this->resolveQueryColumn($column);
@@ -52,8 +59,56 @@ class ModelTranslatableQueryBuilder extends Builder
     }
 
     /**
+     * Laravel only copies the conditions and their bindings from a nested query.
+     */
+    #[Override]
+    public function addNestedWhereQuery(mixed $query, mixed $boolean = 'and'): static
+    {
+        if ($query instanceof self && $query->wheres) {
+            foreach ($query->translationJoins as [$key, $locale]) {
+                $this->joinTranslation($key, $locale);
+            }
+        }
+
+        return parent::addNestedWhereQuery($query, $boolean);
+    }
+
+    /**
+     * Prevent translation columns and timestamps from overwriting model attributes.
+     */
+    #[Override]
+    public function toSql(): string
+    {
+        if (! $this->translationJoins || ($this->columns !== null && $this->columns !== ['*'])) {
+            return parent::toSql();
+        }
+
+        $columns = $this->columns;
+        $this->columns = [$this->modelTableReference().'.*'];
+
+        try {
+            return parent::toSql();
+        } finally {
+            $this->columns = $columns;
+        }
+    }
+
+    /**
+     * Resolve the table reference used by the outer query, including from() aliases.
+     */
+    protected function modelTableReference(): string
+    {
+        if (is_string($this->from) && preg_match('/\s+as\s+(\S+)$/i', $this->from, $matches)) {
+            return $matches[1];
+        }
+
+        return $this->translatableModel->getTable();
+    }
+
+    /**
      * {@inheritDoc}
      */
+    #[Override]
     public function orderBy($column, $direction = 'asc')
     {
         $column = $this->resolveQueryColumn($column);
@@ -64,6 +119,7 @@ class ModelTranslatableQueryBuilder extends Builder
     /**
      * {@inheritDoc}
      */
+    #[Override]
     public function pluck($column, $key = null)
     {
         return parent::pluck(
@@ -101,7 +157,22 @@ class ModelTranslatableQueryBuilder extends Builder
 
         $this->joinTranslation($normalizedKey);
 
-        return $this->getQualifiedTranslationValueColumn($normalizedKey);
+        $value = $this->getQualifiedTranslationValueColumn($normalizedKey);
+
+        if ($normalizedKey === $column) {
+            return $value;
+        }
+
+        // Nested values are stored as JSON, including the quotes around strings.
+        $wrapped = $this->grammar->wrap($value);
+
+        return match ($this->connection->getDriverName()) {
+            'sqlite' => new Expression("json_extract({$wrapped}, '$')"),
+            'pgsql' => new Expression("({$wrapped}::jsonb #>> '{}')"),
+            'mysql', 'mariadb' => new Expression("json_unquote({$wrapped})"),
+            'sqlsrv' => new Expression("json_value({$wrapped}, '$')"),
+            default => $value,
+        };
     }
 
     /**
@@ -165,16 +236,21 @@ class ModelTranslatableQueryBuilder extends Builder
             return;
         }
 
-        $modelTable = $this->translatableModel->getTable();
-        $modelPrimaryKeyName = $this->translatableModel->getKeyName();
-        $modelMorphClass = $this->translatableModel->getMorphClass();
+        $modelKey = $this->modelTableReference().'.'.$this->translatableModel->getKeyName();
 
-        $this->leftJoin("model_translations as {$translationsTableAlias}", static function (JoinClause $join) use ($translationsTableAlias, $modelTable, $modelPrimaryKeyName, $modelMorphClass, $key, $locale) {
-            $join->on("{$translationsTableAlias}.translatable_id", '=', $modelTable.'.'.$modelPrimaryKeyName)
-                ->where("{$translationsTableAlias}.translatable_type", '=', $modelMorphClass)
-                ->where("{$translationsTableAlias}.key", '=', $key)
-                ->where("{$translationsTableAlias}.locale", '=', $locale);
-        });
+        if (in_array($this->connection->getDriverName(), ['pgsql', 'sqlite'], true)) {
+            $modelKey = new Expression('cast('.$this->grammar->wrap($modelKey).' as text)');
+        }
+
+        // Keep common column names like key, value and created_at out of the outer query.
+        $translations = $this->connection->table('model_translations')
+            ->select(['translatable_id as translation_owner', 'value as translation_value'])
+            ->where('translatable_type', $this->translatableModel->getMorphClass())
+            ->where('key', $key)
+            ->where('locale', $locale);
+
+        $this->leftJoinSub($translations, $translationsTableAlias, "{$translationsTableAlias}.translation_owner", '=', $modelKey);
+        $this->translationJoins[$translationsTableAlias] = [$key, $locale];
     }
 
     /**
@@ -188,7 +264,7 @@ class ModelTranslatableQueryBuilder extends Builder
     {
         $locale = $locale ?? app()->currentLocale();
 
-        return $this->getTranslationsTableAlias($key, $locale).'.value';
+        return $this->getTranslationsTableAlias($key, $locale).'.translation_value';
     }
 
     /**
@@ -200,15 +276,7 @@ class ModelTranslatableQueryBuilder extends Builder
      */
     protected function hasJoinedTranslation(string $key, string $locale): bool
     {
-        $tableAlias = $this->getTranslationsTableAlias($key, $locale);
-
-        foreach ((array) $this->joins as $join) {
-            if ($join->table === "model_translations as {$tableAlias}") {
-                return true;
-            }
-        }
-
-        return false;
+        return isset($this->translationJoins[$this->getTranslationsTableAlias($key, $locale)]);
     }
 
     /**
@@ -226,6 +294,7 @@ class ModelTranslatableQueryBuilder extends Builder
     /**
      * {@inheritDoc}
      */
+    #[Override]
     public function newQuery()
     {
         return (new static($this->connection, $this->grammar, $this->processor))

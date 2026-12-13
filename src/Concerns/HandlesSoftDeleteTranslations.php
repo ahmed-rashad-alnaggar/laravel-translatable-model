@@ -8,11 +8,11 @@ use Illuminate\Database\Eloquent\Model;
 trait HandlesSoftDeleteTranslations
 {
     /**
-     * Boot the HandlesSoftDeleteTranslations trait. 
+     * Boot the HandlesSoftDeleteTranslations trait.
      *
      * @return void
      */
-    public static function bootHandlesSoftDeleteTranslations(): void
+    protected static function bootHandlesSoftDeleteTranslations(): void
     {
         // Flush all related translations when the model is deleted, with respect to soft-deletes.
         static::deleted(static function (/** @var \Illuminate\Database\Eloquent\Model&\Alnaggar\Laravel\TranslatableModel\HasTranslations $model */ Model $model): void {

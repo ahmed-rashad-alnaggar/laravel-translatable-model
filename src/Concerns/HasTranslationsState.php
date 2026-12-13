@@ -15,11 +15,11 @@ trait HasTranslationsState
     protected ModelTranslationsState $translationsState;
 
     /**
-     * Boot the HasTranslationsState trait. 
+     * Boot the HasTranslationsState trait.
      *
      * @return void
      */
-    public static function bootHasTranslationsState(): void
+    protected static function bootHasTranslationsState(): void
     {
         // Defer saving/deleting translations until the model is saved.
         static::saved(static function (/** @var \Illuminate\Database\Eloquent\Model&\Alnaggar\Laravel\TranslatableModel\HasTranslations $model */ Model $model): void {
@@ -28,13 +28,22 @@ trait HasTranslationsState
     }
 
     /**
-     * Initialize the HasTranslationsState trait. 
+     * Initialize the HasTranslationsState trait.
      *
      * @return void
      */
-    public function initializeHasTranslationsState(): void
+    protected function initializeHasTranslationsState(): void
     {
         $this->translationsState = new ModelTranslationsState($this);
+    }
+
+    public function __clone(): void
+    {
+        $this->translationsState = $this->translationsState->copyFor($this);
+
+        if (method_exists(parent::class, '__clone') && is_callable([parent::class, '__clone'])) {
+            parent::__clone();
+        }
     }
 
     /**

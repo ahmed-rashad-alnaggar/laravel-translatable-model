@@ -18,7 +18,6 @@ trait ManagesTranslations
     {
         if (
             isset($this->attributes[$this->getKeyName()])
-            && ! $this->getTranslationsState()->isAllLoaded()
             && ! $this->getTranslationsState()->isLoaded($locale)
         ) {
             $this->getTranslationsState()->load($locale);

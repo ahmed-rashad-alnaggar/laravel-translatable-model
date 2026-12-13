@@ -118,10 +118,10 @@ trait InteractsWithTranslatableAttributes
      */
     public function isTranslatableAttribute(string $key): bool
     {
-        $wildcardKey = $this->normalizeConcreteKeyToLookupWildcardPattern($key);
+        $map = $this->getCachedTranslatablesMap();
 
-        return isset($this->getCachedTranslatablesMap()['literals'][$key])
-            || isset($this->getCachedTranslatablesMap()['wildcards'][$wildcardKey]);
+        return isset($map['literals'][$key])
+            || (str_contains($key, '.') && isset($map['wildcards'][$this->normalizeConcreteKeyToLookupWildcardPattern($key)]));
     }
 
     /**
@@ -132,10 +132,10 @@ trait InteractsWithTranslatableAttributes
      */
     public function isNestingTranslatableAttributes(string $key): bool
     {
-        $wildcardKey = $this->normalizeConcreteKeyToLookupWildcardPattern($key);
+        $nested = $this->getCachedTranslatablesMap()['nested'];
 
-        return isset($this->getCachedTranslatablesMap()['nested'][$key])
-            || isset($this->getCachedTranslatablesMap()['nested'][$wildcardKey]);
+        return isset($nested[$key])
+            || (str_contains($key, '.') && isset($nested[$this->normalizeConcreteKeyToLookupWildcardPattern($key)]));
     }
 
     /**
@@ -181,6 +181,7 @@ trait InteractsWithTranslatableAttributes
             : array_values(array_unique([
                 ...(property_exists($this, 'translatables') ? $this->translatables : []),
                 ...$this->translatables(),
+                ...(method_exists($this, 'additionalTranslatables') ? $this->additionalTranslatables() : []),
             ]));
 
         foreach ($translatables as $translatable) {
@@ -299,16 +300,16 @@ trait InteractsWithTranslatableAttributes
      *
      * @param string $key
      * @param bool $keyVerifiedExistenceAgainstModelData
+     * @param array|null $attribute Already decoded column data for a batch of nested keys.
      * @return string
      *
      * @throws \InvalidArgumentException
      * @throws \LogicException
      */
-    protected function resolveTranslationKey(string $key, bool $keyVerifiedExistenceAgainstModelData = false): string
+    protected function resolveTranslationKey(string $key, bool $keyVerifiedExistenceAgainstModelData = false, ?array $attribute = null): string
     {
         $keySegments = null;
         $column = null;
-        $attribute = null;
 
         if (! $keyVerifiedExistenceAgainstModelData) {
             $keySegments = explode('.', $key);
@@ -394,11 +395,20 @@ trait InteractsWithTranslatableAttributes
             ? $key
             : $this->normalizeConcreteKeyToLookupWildcardPattern($key);
 
-        [$concreteTranslatableAttributes, $nestedWildcardTranslatableAttributes] =
-            Arr::partition(
-                $this->getCachedTranslatablesMap()['nested'][$lookupKey] ?? [],
-                static fn ($nestedKey) => ! str_contains($nestedKey, '*')
-            );
+        $concreteTranslatableAttributes = [];
+        $nestedWildcardTranslatableAttributes = [];
+
+        foreach ($this->getCachedTranslatablesMap()['nested'][$lookupKey] ?? [] as $path) {
+            if (str_contains($path, '*')) {
+                $nestedWildcardTranslatableAttributes[] = $path;
+            } else {
+                $concreteTranslatableAttributes[] = $path;
+            }
+        }
+
+        if (! $nestedWildcardTranslatableAttributes) {
+            return $concreteTranslatableAttributes;
+        }
 
         // Recursively walk a wildcard pattern's segments from a given depth,
         // matching them against live array data, and collect the concrete,
@@ -444,23 +454,21 @@ trait InteractsWithTranslatableAttributes
             return $patternConcreteTranslatableAttributes;
         };
 
-        if (filled($nestedWildcardTranslatableAttributes)) {
-            $keySegments = explode('.', $key);
-            $keySegmentsCount = count($keySegments);
+        $keySegments = explode('.', $key);
+        $keySegmentsCount = count($keySegments);
+        $attribute = $this->getArrayAttributeByKey($keySegments[0]);
 
-            $column = $keySegments[0];
-            $attribute = $keySegmentsCount === 1
-                ? $this->getArrayAttributeByKey($column)
-                : Arr::get($this->getArrayAttributeByKey($column), implode('.', array_slice($keySegments, 1)));
+        if ($keySegmentsCount > 1) {
+            $attribute = Arr::get($attribute, Str::after($key, '.'));
+        }
 
-            foreach ($nestedWildcardTranslatableAttributes as $nestedWildcardTranslatableAttribute) {
-                $patternSegments = $this->getCachedTranslatablesMap()['wildcards']["{$lookupKey}.{$nestedWildcardTranslatableAttribute}"];
+        foreach ($nestedWildcardTranslatableAttributes as $nestedWildcardTranslatableAttribute) {
+            $patternSegments = $this->getCachedTranslatablesMap()['wildcards']["{$lookupKey}.{$nestedWildcardTranslatableAttribute}"];
 
-                array_push(
-                    $concreteTranslatableAttributes,
-                    ...$traverseAndCollectConcreteTranslatableAttributesForWildcardPatternSegments($attribute, $patternSegments, $keySegmentsCount, '')
-                );
-            }
+            array_push(
+                $concreteTranslatableAttributes,
+                ...$traverseAndCollectConcreteTranslatableAttributesForWildcardPatternSegments($attribute, $patternSegments, $keySegmentsCount, '')
+            );
         }
 
         return $concreteTranslatableAttributes;

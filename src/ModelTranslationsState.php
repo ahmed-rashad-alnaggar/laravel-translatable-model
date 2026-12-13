@@ -21,6 +21,13 @@ class ModelTranslationsState
     protected array $translations = [];
 
     /**
+     * A committed upsert can populate part of a locale without loading its other keys.
+     *
+     * @var array<string, true>
+     */
+    protected array $loadedLocales = [];
+
+    /**
      * Translations queued for upsert on commit, keyed by locale then attribute key.
      *
      * @var array<string, array<string, string>>
@@ -74,6 +81,17 @@ class ModelTranslationsState
     }
 
     /**
+     * Give a cloned model its own cache and pending changes.
+     */
+    public function copyFor(Model $model): static
+    {
+        $state = clone $this;
+        $state->model = $model;
+
+        return $state;
+    }
+
+    /**
      * Fetch and cache translations for a single locale, overwriting whatever was previously cached for it.
      *
      * @param string $locale
@@ -83,6 +101,8 @@ class ModelTranslationsState
     {
         $this->translations[$locale] =
             app(ModelTranslationsRepository::class)->getModelTranslationsForLocale($this->model->getMorphClass(), $this->model->getKey(), $locale);
+
+        $this->loadedLocales[$locale] = true;
 
         return $this;
     }
@@ -406,7 +426,7 @@ class ModelTranslationsState
      */
     public function isLoaded(string $locale): bool
     {
-        return array_key_exists($locale, $this->originals());
+        return $this->isAllLoaded || isset($this->loadedLocales[$locale]);
     }
 
     /**
@@ -512,6 +532,7 @@ class ModelTranslationsState
     public function reset(): static
     {
         $this->translations = [];
+        $this->loadedLocales = [];
         $this->isAllLoaded = false;
 
         return $this->clear();

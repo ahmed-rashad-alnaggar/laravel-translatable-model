@@ -1,8 +1,8 @@
 # Laravel Translatable Model
 
-![I Stand With Palestine Badge](./arts/PalestineBadge.svg)
+![I Stand With Palestine Badge](https://raw.githubusercontent.com/ahmed-rashad-alnaggar/laravel-translatable-model/main/arts/PalestineBadge.svg)
 
-![I Stand With Palestine Banner](./arts/PalestineBanner.svg)
+![I Stand With Palestine Banner](https://raw.githubusercontent.com/ahmed-rashad-alnaggar/laravel-translatable-model/main/arts/PalestineBanner.svg)
 
 [![Latest Stable Version](https://img.shields.io/packagist/v/alnaggar/laravel-translatable-model)](https://packagist.org/packages/alnaggar/laravel-translatable-model)
 [![Total Downloads](https://img.shields.io/packagist/dt/alnaggar/laravel-translatable-model)](https://packagist.org/packages/alnaggar/laravel-translatable-model)
@@ -25,14 +25,15 @@ A package that stores model attribute translations in a separate database table.
 - [Querying](#querying)
 - [Disabling Translations](#disabling-translations)
 - [API Reference](#api-reference)
+- [Testing](#testing)
 - [Contributing](#contributing)
 - [Credits](#credits)
 - [License](#license)
 
 ## Requirements
 
-- PHP 8.2+
-- Laravel 12.3+
+- PHP 8.3 or later in the 8.x series
+- Laravel 13.27 or later in the 13.x series
 
 ## Installation
 
@@ -78,7 +79,7 @@ The package publishes a migration that creates the `model_translations` table:
 | `translatable_id`           | `string(36)`       | Stored as a string so both numeric and string (e.g. UUID) primary keys work                                                                                                              |
 | `locale`                    | `string(10)`       |                                                                                                                                                                                          |
 | `key`                       | `string(255)`      | The translation key — identical to the attribute name for a literal translatable; see [Wildcard Translatables](#wildcard-translatables) for how this differs for a wildcard-declared one |
-| `value`                     | `text`, `nullable` |                                                                                                                                                                                          |
+| `value`                     | `text`             |                                                                                                                                                                                          |
 | `created_at` / `updated_at` | `timestamps`       |                                                                                                                                                                                          |
 
 The table has a composite primary key on `(translatable_type, translatable_id, locale, key)`.
@@ -118,6 +119,45 @@ The declared attributes hold a *placeholder* as their raw database value, not th
 > [!WARNING]
 > A translatable attribute, [dynamic](#dynamic-translatables) or not, must always correspond to a real model attribute: either a model column itself or a nested attribute within one. That model column must also be loaded on the model — if it was excluded from the query using `select()`, for example, the attribute **will not be intercepted during normal model attribute access (except JSON selector access)**, and accessing it through **CRUD access or JSON selector access will throw an exception**.
 
+### Extending translatable declarations
+
+A model or an independent trait can supply a protected `additionalTranslatables(): array`
+method. The parent merges the `$translatables` property, `translatables()` and
+`additionalTranslatables()` in that order and removes duplicate paths. The first
+lookup builds the map once per model instance.
+
+```php
+use Alnaggar\Laravel\TranslatableModel\HasTranslations;
+use Illuminate\Database\Eloquent\Model;
+
+trait TranslatesMetadata
+{
+    protected function additionalTranslatables(): array
+    {
+        return ['meta.description', 'links.*:uuid.label'];
+    }
+}
+
+class Article extends Model
+{
+    use HasTranslations;
+    use TranslatesMetadata;
+
+    protected array $translatables = ['title'];
+
+    protected function translatables(): array
+    {
+        return ['subtitle'];
+    }
+}
+
+(new Article)->getTranslatables();
+// ['title', 'subtitle', 'meta.description', 'links.*:uuid.label']
+```
+
+The hook is optional. Return paths directly and avoid calling `getTranslatables()`
+inside the hook, since that would start the same lookup again.
+
 ### Get translation(s)
 
 ```php
@@ -134,7 +174,7 @@ $titleAr = $post['title'];
 
 $allTitles = $post->getTranslations(
     key: 'title',
-    locales: null // Applying every locale the model has translations for
+    locales: null, // Applying every locale the model has translations for
     fallbackStrategy: null // Applying the model's (or config's) default fallback strategy
 );
 ```
@@ -234,12 +274,19 @@ if ($post->hasTranslation('title', 'ar')) {
 
 ### Persisting behavior
 
-All translation operations are queued on the model instance and only persisted when the model **is saved** — nothing hits the database until `save()`.
+Translation writes are queued on the model instance until `save()` runs. Reads can query the database to load existing translations.
 
 **Deleting the model flushes all its translations automatically.** For models using `SoftDeletes`, translations are flushed only on a force-delete by default; set `flush_translations_on_soft_delete` to `true` in the package config (or override `shouldFlushTranslationsOnSoftDelete()` on the model) to flush on soft-delete too.
 
 > [!WARNING]
-> Persisting queued translations relies on the model's save-related events firing — that's the mechanism that actually commits them to the database when `save()` runs. Anything that suppresses model events means `save()` succeeds and the model's own columns are written normally, but **queued translations are silently never persisted**. This includes Laravel's `WithoutModelEvents` trait (commonly used in seeders/tests), `Model::withoutEvents(...)`, and quiet variants like `saveQuietly()`/`updateQuietly()`/`deleteQuietly()` — any case where model events are disabled, not just these specific ones.
+> Use instance methods such as `$post->save()` and `$post->delete()` to persist or clean up translations. Quiet methods and `Model::withoutEvents()` suppress the required events. A quiet save leaves pending translations on that instance until a normal save. Bulk operations such as `Post::query()->update(...)`, `upsert()`, and mass deletes bypass the translation queue. They can overwrite placeholders or leave orphaned translations.
+
+### Eloquent model behavior
+
+- **Dirty tracking** reflects raw model columns. A translation-only edit can leave `isDirty()` and `wasChanged()` false. Check `$post->getTranslationsState()->hasPendingChanges()` before saving. Use `original($key, $locale)` on the state for previously loaded translations. Eloquent's `getOriginal()` reads the model's own columns.
+- **Partial selects** need both the primary key and the relevant column to load saved translations. For a nested field, select the containing JSON column. A JSON selector can add a missing literal leaf to a loaded column.
+- **Replication** copies raw model attributes. `replicate()` starts with an empty translation state, so assign any translations you want on the copy before saving it. PHP `clone` preserves the model ID and copies pending changes into an independent queue.
+- **Refreshing** discards pending changes and reloads translations on the next read. `refreshForUpdate()` locks the model row while translation reads remain separate queries.
 
 ## Nested Translatables
 
@@ -297,7 +344,7 @@ protected function translatables(): array
 ```
 
 > [!WARNING]
-> Every item must actually carry its identity field (`id` by default, or whatever `*:fieldName` names) for its translation to be tracked. An item missing that field cannot have its translation key resolved and **will result in an exception**.
+> Each item needs a nonblank identity (`id` by default, or the field named by `*:fieldName`). Siblings must have distinct identities. Missing or duplicate identities raise a `LogicException` when the package resolves the list.
 
 > [!WARNING]
 > Mixing literal numeric segments and wildcard segments across the levels of a single translatable path - e.g. `items.0.subitems.*.name` - is not supported. Every array-index level in the path must be declared the same way, either all literal or all wildcard.
@@ -328,7 +375,7 @@ class Setting extends Model
 With this enabled, the model's translatable attributes are *discovered* from what's already stored in `model_translations`, instead of coming from `translatables()`.
 
 > [!NOTE]
-> `hasDynamicTranslatables()` and `$translatables`/`translatables()` are mutually exclusive, not merged — a dynamic model's `$translatables`/`translatables()` (if any) is ignored entirely in favor of discovery.
+> Dynamic models skip all declarations, including `$translatables`, `translatables()` and `additionalTranslatables()`.
 
 A dynamic key only needs to be registered explicitly with `rememberDynamicTranslatable()` when it is being translated **for the first time** — that is, when no translation for the key has ever been stored, or when all existing translations for that key have since been deleted. Once a translation exists, the key is discovered automatically on subsequent use.
 
@@ -337,7 +384,7 @@ For example, in a seeder, register the key before assigning its first translatio
 ```php
 $generalSettings = Setting::create([
     'key' => 'general_settings',
-    'value' => []
+    'value' => ['app_name' => null]
 ]);
 
 $generalSettings->rememberDynamicTranslatable('value.app_name');
@@ -369,14 +416,17 @@ Write your own by extending the abstract `FallbackStrategy` class and implementi
 
 ## Casting
 
-Every translatable attribute — literal (whether direct or nested) or wildcard — is fully subject to whatever Eloquent cast its own column declares (`array`, `AsCollection`, `encrypted`, `encrypted:array`, a custom `CastsAttributes` class, etc.). A write runs through the real cast pipeline before its translation is extracted, and a read re-applies the same cast after the translation is merged back in.
+Normal model assignments run through Eloquent's casts and mutators. Reads apply the column's cast after the package resolves the translation. The package bypasses object and accessor caching for translated values so switching locales on the same model returns the correct value. Ordinary columns keep their native caching behavior.
+
+> [!IMPORTANT]
+> A nested translation is stored separately as JSON. An encrypted cast on the containing column protects the raw column only. For encrypted translations, translate the entire encrypted column.
 
 > [!WARNING]
 > If a column - whether declared translatable itself, or one that nests
 > translatable attributes under it - uses an object-returning cast (e.g.
 > `AsCollection`, `AsArrayObject`, or any custom `Castable`), mutating it in
 > place - `$model->column['key'] = $value;` - is never intercepted.
-> The change bypasses translations entirely and is written straight into the raw column.
+> Translated cast objects are read without Eloquent's object cache. In-place edits won't be saved.
 > Always read the value, mutate a copy, then reassign it:
 >
 > ```php
@@ -406,7 +456,11 @@ Post::where('title', 'like', '%hello%')
 Post::whereIn('meta->title', ['Hello', 'Hi'])->get();
 
 Post::pluck('title', 'id');
+
+Post::whereSlugAndTitle('welcome', 'Hello')->first();
 ```
+
+The translation builder shares Laravel's query builder macros. A macro that calls `where('title', ...)` uses the current locale on a model with a translatable title. Registering a macro on `ModelTranslatableQueryBuilder` also makes it available on ordinary query builders.
 
 Nested literal attributes use Laravel's JSON selector syntax:
 
@@ -565,6 +619,45 @@ Per-instance state for reading, staging, and committing translations.
 | `connection()`                          | `?string`          | Get the configured translations database connection               |
 | `defaultFallbackStrategy()`             | `FallbackStrategy` | Get the application's default fallback strategy                   |
 | `shouldFlushTranslationsOnSoftDelete()` | `bool`             | Determine whether translations are flushed on soft-delete         |
+
+## Testing
+
+Run the PHPUnit suite from the package root. The feature tests use the package migration with in-memory SQLite by default. Enable the `pdo_sqlite` PHP extension.
+
+```bash
+composer install
+composer test
+```
+
+### Benchmarking
+
+Run `vendor/bin/sail php -d pcov.enabled=0 tests/benchmark.php` to measure model access, SQLite queries, and wildcard list reads and replacements. The benchmark uses an isolated in-memory database and reports median wall and CPU microseconds per operation over nine batches after warm-up. List replacements measure in-memory assignment, excluding `save()`.
+
+Pass a compatible checkout's `src` directory as the final argument to benchmark that version with the same fixtures and dependencies. Use a path visible inside Sail and check the source path printed in the first line.
+
+### Local development with Sail and Boost
+
+After installing Composer dependencies, run these commands once in a fresh checkout with Docker running.
+
+```bash
+cp .env.example .env
+vendor/bin/sail up -d --wait
+vendor/bin/sail artisan migrate --no-interaction
+vendor/bin/sail artisan boost:install --no-interaction
+vendor/bin/sail composer test
+```
+
+To run the suite against Sail's PostgreSQL test database, use the following command. Each test creates its tables inside a transaction and rolls it back.
+
+```bash
+vendor/bin/sail run env DB_CONNECTION=pgsql DB_DATABASE=testing vendor/bin/phpunit
+```
+
+The development environment runs PHP 8.5 and PostgreSQL 18 on a private Docker network. The package includes a CLI-only Artisan entry point for migrations and Laravel Boost. No host ports are published.
+
+Open the package root in Antigravity, Claude Code, Codex, or GitHub Copilot. The Boost installer generates local MCP settings, guidelines, and skills for all four agents from `boost.json`. Keep Sail running while using Boost.
+
+Use `vendor/bin/sail stop` to stop the containers and `vendor/bin/sail up -d --wait` to start them again.
 
 ## Contributing
 
